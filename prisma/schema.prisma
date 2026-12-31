@@ -1,0 +1,735 @@
+// Artisan & Building Materials Marketplace — v1 schema
+// Money: integer kobo (₦1 = 100 kobo). Locations: PostGIS geography(Point, 4326).
+// Spatial (GiST) indexes are declared on each model with a location column.
+
+generator client {
+  provider        = "prisma-client"
+  output          = "../src/generated/prisma"
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+// Connection URL lives in prisma.config.ts (Prisma 7).
+datasource db {
+  provider   = "postgresql"
+  extensions = [postgis, pg_trgm]
+}
+
+// ───────────────────────── Enums ─────────────────────────
+
+enum Role {
+  CLIENT
+  CONTRACTOR
+  ARTISAN
+  VENDOR
+  ADMIN
+}
+
+enum UserStatus {
+  ACTIVE
+  SUSPENDED
+}
+
+enum VerificationStatus {
+  UNVERIFIED
+  PENDING
+  VERIFIED
+  REJECTED
+}
+
+enum RateType {
+  DAILY
+  PER_JOB
+  NEGOTIABLE
+}
+
+enum VendorType {
+  RETAILER
+  WHOLESALER
+  MANUFACTURER
+}
+
+enum ProductUnit {
+  PIECE
+  BAG
+  TON
+  SQUARE_METRE
+  METRE
+  LENGTH
+  LITRE
+  GALLON
+  CARTON
+  SET
+  TRIP // e.g. a trip of sand or granite
+}
+
+enum BookingStatus {
+  REQUESTED // waiting for the artisan / contractor
+  ACCEPTED
+  DECLINED
+  CANCELLED
+  COMPLETED
+}
+
+enum NotificationKind {
+  MESSAGE
+  BOOKING
+  REVIEW
+  OPPORTUNITY
+  QUOTE // quotes on job posts, both sides
+  PRICE_DROP
+  CHEAPER_NEARBY
+}
+
+enum WatchSource {
+  SAVED
+  VIEWED
+}
+
+enum JobStatus {
+  OPEN
+  CLOSED // by the poster, or expired
+  HIRED // a quote was accepted
+  REMOVED // taken down by an admin after a report
+}
+
+/**
+ * When the poster wants the work to start.
+ */
+enum JobStart {
+  ASAP
+  THIS_WEEK
+  THIS_MONTH
+  FLEXIBLE
+}
+
+/**
+ * Who buys the materials.
+ */
+enum JobMaterials {
+  CUSTOMER
+  PRO
+  DISCUSS
+}
+
+enum QuoteStatus {
+  SENT
+  VIEWED // the poster opened the job's quote list
+  SHORTLISTED
+  DECLINED
+  ACCEPTED // became a booking
+  WITHDRAWN // by the pro
+}
+
+enum ReportReason {
+  SPAM
+  SCAM
+  WRONG_INFO
+  OFFENSIVE
+  OTHER
+}
+
+enum ReportStatus {
+  OPEN
+  DISMISSED
+  ACTIONED // job removed
+}
+
+enum MessageKind {
+  TEXT
+  SYSTEM // "Booking accepted", etc.
+}
+
+enum DocumentType {
+  NIN
+  DRIVERS_LICENSE
+  INTL_PASSPORT
+  CAC_CERTIFICATE
+  TRADE_CERTIFICATE
+}
+
+// ───────────────────────── Location lookups ─────────────────────────
+
+model State {
+  id       Int       @id @default(autoincrement())
+  name     String    @unique // 36 states + FCT
+  slug     String    @unique
+  lat      Float // capital city: fallback location
+  lng      Float
+  lgas     Lga[]
+  users    User[]
+  stores   Store[]
+  bookings Booking[]
+  jobPosts JobPost[]
+
+  @@map("states")
+}
+
+model Lga {
+  id        Int        @id @default(autoincrement())
+  stateId   Int
+  name      String
+  slug      String
+  lat       Float // centroid: fallback when the browser gives no location
+  lng       Float
+  state     State      @relation(fields: [stateId], references: [id])
+  users     User[]
+  stores    Store[]
+  bookings  Booking[]
+  jobPosts  JobPost[]
+  jobAlerts JobAlert[]
+
+  @@unique([stateId, slug])
+  @@map("lgas")
+}
+
+// ───────────────────────── Identity ─────────────────────────
+
+model User {
+  id                String     @id @default(cuid())
+  email             String     @unique // always stored lowercased + trimmed
+  emailVerifiedAt   DateTime? // set once, by the sign-up code or by Google
+  passwordHash      String? // Argon2id (PHC string); null for Google-only accounts
+  passwordChangedAt DateTime?
+  googleSub         String?    @unique // Google account id ("sub"), when linked
+  role              Role? // null until onboarding; locked once set
+  status            UserStatus @default(ACTIVE)
+  fullName          String?
+  phone             String? // E.164, e.g. +2348012345678 (contact only, not login)
+  avatarKey         String? // R2 object key
+  stateId           Int?
+  lgaId             Int?
+  address           String?
+  onboardedAt       DateTime?
+  lastLoginAt       DateTime?
+  // Denormalised from reviews (kept in step inside the review transaction).
+  ratingAvg         Float?
+  ratingCount       Int        @default(0)
+  createdAt         DateTime   @default(now())
+  updatedAt         DateTime   @updatedAt
+
+  state                State?                 @relation(fields: [stateId], references: [id])
+  lga                  Lga?                   @relation(fields: [lgaId], references: [id])
+  clientProfile        ClientProfile?
+  contractorProfile    ContractorProfile?
+  artisanProfile       ArtisanProfile?
+  vendorProfile        VendorProfile?
+  documents            VerificationDocument[] @relation("DocumentOwner")
+  reviewedDocuments    VerificationDocument[] @relation("DocumentReviewer")
+  bookingsMade         Booking[]              @relation("BookingClient")
+  bookingsReceived     Booking[]              @relation("BookingProvider")
+  reviewsWritten       Review[]               @relation("ReviewAuthor")
+  reviewsReceived      Review[]               @relation("ReviewSubject")
+  conversationsA       Conversation[]         @relation("ConversationUserA")
+  conversationsB       Conversation[]         @relation("ConversationUserB")
+  messagesSent         Message[]
+  notifications        Notification[]
+  notificationSettings NotificationSettings?
+  productWatches       ProductWatch[]
+  jobPosts             JobPost[]
+  jobQuotes            JobQuote[]
+  savedJobs            SavedJob[]
+  jobAlerts            JobAlert[]
+  jobReports           JobReport[]
+
+  @@index([role])
+  @@map("users")
+}
+
+// ───────────────────────── Taxonomies (admin-managed) ─────────────────────────
+
+model Trade {
+  id       Int     @id @default(autoincrement())
+  name     String // e.g. "Tiling", "POP Ceiling", "Plumbing"
+  slug     String  @unique
+  parentId Int? // e.g. Finishing → Tiling
+  isActive Boolean @default(true)
+  parent   Trade?  @relation("TradeTree", fields: [parentId], references: [id])
+  children Trade[] @relation("TradeTree")
+
+  primaryForArtisans ArtisanProfile[]    @relation("ArtisanPrimaryTrade")
+  artisans           ArtisanProfile[]    @relation("ArtisanSkills")
+  contractors        ContractorProfile[] @relation("ContractorTrades")
+  jobPosts           JobPost[]
+  jobAlerts          JobAlert[]
+
+  @@map("trades")
+}
+
+model MaterialCategory {
+  id       Int                @id @default(autoincrement())
+  name     String // e.g. "Floor tiles"
+  slug     String             @unique
+  parentId Int? // Finishing → Tiles → Floor tiles
+  isActive Boolean            @default(true)
+  parent   MaterialCategory?  @relation("CategoryTree", fields: [parentId], references: [id])
+  children MaterialCategory[] @relation("CategoryTree")
+  products Product[]
+  vendors  VendorProfile[]    @relation("VendorCategories")
+
+  @@map("material_categories")
+}
+
+// ───────────────────────── Role profiles (exactly one per user) ─────────────────────────
+
+model ClientProfile {
+  id        String   @id @default(cuid())
+  userId    String   @unique
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("client_profiles")
+}
+
+model ContractorProfile {
+  id                 String                                 @id @default(cuid())
+  userId             String                                 @unique
+  companyName        String
+  cacNumber          String? // RC/BN number
+  bio                String?
+  yearsExperience    Int?
+  teamSize           Int?
+  logoKey            String?
+  serviceStateIds    Int[] // states they take jobs in
+  location           Unsupported("geography(Point, 4326)")?
+  verificationStatus VerificationStatus                     @default(UNVERIFIED)
+  createdAt          DateTime                               @default(now())
+  updatedAt          DateTime                               @updatedAt
+
+  user      User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  trades    Trade[]         @relation("ContractorTrades")
+  portfolio PortfolioItem[]
+
+  @@index([location], type: Gist, map: "contractor_profiles_location_gix")
+  @@map("contractor_profiles")
+}
+
+model ArtisanProfile {
+  id                 String                                 @id @default(cuid())
+  userId             String                                 @unique
+  primaryTradeId     Int
+  bio                String?
+  yearsExperience    Int?
+  rateType           RateType                               @default(NEGOTIABLE)
+  rateKobo           Int? // starting rate for DAILY / PER_JOB
+  serviceRadiusKm    Int                                    @default(15)
+  isAvailable        Boolean                                @default(true)
+  location           Unsupported("geography(Point, 4326)")? // base / workshop
+  verificationStatus VerificationStatus                     @default(UNVERIFIED)
+  createdAt          DateTime                               @default(now())
+  updatedAt          DateTime                               @updatedAt
+
+  user         User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  primaryTrade Trade           @relation("ArtisanPrimaryTrade", fields: [primaryTradeId], references: [id])
+  skills       Trade[]         @relation("ArtisanSkills")
+  portfolio    PortfolioItem[]
+
+  @@index([primaryTradeId])
+  @@index([location], type: Gist, map: "artisan_profiles_location_gix")
+  @@map("artisan_profiles")
+}
+
+model VendorProfile {
+  id                 String             @id @default(cuid())
+  userId             String             @unique
+  businessName       String
+  businessType       VendorType
+  cacNumber          String?
+  bio                String?
+  logoKey            String?
+  verificationStatus VerificationStatus @default(UNVERIFIED)
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+
+  user       User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  stores     Store[]
+  products   Product[]
+  categories MaterialCategory[] @relation("VendorCategories")
+
+  @@map("vendor_profiles")
+}
+
+// ───────────────────────── Portfolio ─────────────────────────
+
+model PortfolioItem {
+  id                  String    @id @default(cuid())
+  artisanProfileId    String?
+  contractorProfileId String?
+  title               String
+  description         String?
+  imageKeys           String[] // R2 keys, first = cover
+  locationText        String? // "Lekki Phase 1, Lagos"
+  completedAt         DateTime?
+  createdAt           DateTime  @default(now())
+
+  artisan    ArtisanProfile?    @relation(fields: [artisanProfileId], references: [id], onDelete: Cascade)
+  contractor ContractorProfile? @relation(fields: [contractorProfileId], references: [id], onDelete: Cascade)
+
+  @@index([artisanProfileId])
+  @@index([contractorProfileId])
+  @@map("portfolio_items")
+}
+
+// ───────────────────────── Vendor stores & products ─────────────────────────
+
+model Store {
+  id               String                                @id @default(cuid())
+  vendorProfileId  String
+  name             String // "Main branch – Ojo Alaba"
+  address          String
+  stateId          Int
+  lgaId            Int
+  location         Unsupported("geography(Point, 4326)")
+  phone            String?
+  openingHours     Json? // { mon: ["08:00","18:00"], ... }
+  offersDelivery   Boolean                               @default(false)
+  deliveryRadiusKm Int?
+  isActive         Boolean                               @default(true)
+  createdAt        DateTime                              @default(now())
+  updatedAt        DateTime                              @updatedAt
+
+  vendor   VendorProfile  @relation(fields: [vendorProfileId], references: [id], onDelete: Cascade)
+  state    State          @relation(fields: [stateId], references: [id])
+  lga      Lga            @relation(fields: [lgaId], references: [id])
+  products StoreProduct[]
+
+  @@index([vendorProfileId])
+  @@index([location], type: Gist, map: "stores_location_gix")
+  @@map("stores")
+}
+
+model Product {
+  id              String      @id @default(cuid())
+  vendorProfileId String
+  categoryId      Int
+  name            String // "Dangote Cement 42.5R"
+  slug            String
+  brand           String?
+  description     String?
+  unit            ProductUnit
+  priceKobo       Int // base price per unit (max ≈ ₦21.4M)
+  imageKeys       String[]
+  isActive        Boolean     @default(true)
+  createdAt       DateTime    @default(now())
+  updatedAt       DateTime    @updatedAt
+
+  vendor   VendorProfile    @relation(fields: [vendorProfileId], references: [id], onDelete: Cascade)
+  category MaterialCategory @relation(fields: [categoryId], references: [id])
+  stores   StoreProduct[]
+  watches  ProductWatch[]
+
+  @@unique([vendorProfileId, slug])
+  @@index([categoryId])
+  // Fast partial-word search: name ILIKE '%dangote%'
+  @@index([name(ops: raw("gin_trgm_ops"))], type: Gin, map: "products_name_trgm_idx")
+  @@index([brand(ops: raw("gin_trgm_ops"))], type: Gin, map: "products_brand_trgm_idx")
+  @@map("products")
+}
+
+// Which store carries which product, with optional branch-specific price.
+model StoreProduct {
+  storeId   String
+  productId String
+  inStock   Boolean  @default(true)
+  priceKobo Int? // null → use Product.priceKobo
+  updatedAt DateTime @updatedAt
+
+  store   Store   @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@id([storeId, productId])
+  @@index([productId])
+  @@map("store_products")
+}
+
+// ───────────────────────── Verification ─────────────────────────
+
+model VerificationDocument {
+  id         String             @id @default(cuid())
+  userId     String
+  type       DocumentType
+  fileKey    String // private R2 bucket
+  status     VerificationStatus @default(PENDING)
+  reviewerId String?
+  reviewNote String?
+  reviewedAt DateTime?
+  createdAt  DateTime           @default(now())
+
+  user     User  @relation("DocumentOwner", fields: [userId], references: [id], onDelete: Cascade)
+  reviewer User? @relation("DocumentReviewer", fields: [reviewerId], references: [id])
+
+  @@index([status])
+  @@map("verification_documents")
+}
+
+// ───────────────────────── Bookings ─────────────────────────
+
+/**
+ * A job request from a client (or contractor) to an artisan or contractor.
+ */
+model Booking {
+  id            String        @id @default(cuid())
+  clientId      String
+  providerId    String
+  title         String // "Tile a 3-bedroom flat"
+  details       String
+  preferredDate DateTime      @db.Date
+  stateId       Int
+  lgaId         Int
+  address       String?
+  budgetKobo    Int?
+  status        BookingStatus @default(REQUESTED)
+  declineReason String?
+  cancelledById String?
+  respondedAt   DateTime?
+  completedAt   DateTime?
+  cancelledAt   DateTime?
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+
+  client   User      @relation("BookingClient", fields: [clientId], references: [id], onDelete: Cascade)
+  provider User      @relation("BookingProvider", fields: [providerId], references: [id], onDelete: Cascade)
+  state    State     @relation(fields: [stateId], references: [id])
+  lga      Lga       @relation(fields: [lgaId], references: [id])
+  review   Review?
+  quote    JobQuote? // when it came from an accepted job quote
+
+  @@index([clientId, createdAt])
+  @@index([providerId, status])
+  @@map("bookings")
+}
+
+// ───────────────────────── Reviews ─────────────────────────
+
+/**
+ * 1–5 stars. Artisans and contractors are reviewed from a completed booking;
+ * vendors by someone they have replied to in Messages (one review each).
+ */
+model Review {
+  id        String    @id @default(cuid())
+  authorId  String
+  subjectId String
+  bookingId String?   @unique
+  rating    Int // 1..5, checked in code and by a CHECK constraint
+  body      String?
+  reply     String?
+  repliedAt DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  author  User     @relation("ReviewAuthor", fields: [authorId], references: [id], onDelete: Cascade)
+  subject User     @relation("ReviewSubject", fields: [subjectId], references: [id], onDelete: Cascade)
+  booking Booking? @relation(fields: [bookingId], references: [id], onDelete: SetNull)
+
+  @@index([subjectId, createdAt])
+  @@map("reviews")
+}
+
+// ───────────────────────── Messages ─────────────────────────
+
+/**
+ * One conversation per pair of users; userAId < userBId so the pair is unique.
+ */
+model Conversation {
+  id            String    @id @default(cuid())
+  userAId       String
+  userBId       String
+  lastMessageAt DateTime  @default(now())
+  aLastReadAt   DateTime?
+  bLastReadAt   DateTime?
+  createdAt     DateTime  @default(now())
+
+  userA    User      @relation("ConversationUserA", fields: [userAId], references: [id], onDelete: Cascade)
+  userB    User      @relation("ConversationUserB", fields: [userBId], references: [id], onDelete: Cascade)
+  messages Message[]
+
+  @@unique([userAId, userBId])
+  @@index([userAId, lastMessageAt])
+  @@index([userBId, lastMessageAt])
+  @@map("conversations")
+}
+
+model Message {
+  id             String      @id @default(cuid())
+  conversationId String
+  senderId       String
+  kind           MessageKind @default(TEXT)
+  body           String
+  bookingId      String? // set on booking updates, links the message to the booking
+  createdAt      DateTime    @default(now())
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  sender       User         @relation(fields: [senderId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, createdAt])
+  @@map("messages")
+}
+
+/// In-app notification (the bell). Rows with a dedupeKey are refreshed in place,
+/// e.g. one "new messages from Ada" row per conversation instead of one per message.
+model Notification {
+  id        String           @id @default(cuid())
+  userId    String
+  kind      NotificationKind
+  title     String
+  body      String?
+  href      String
+  dedupeKey String?
+  readAt    DateTime?
+  createdAt DateTime         @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, dedupeKey])
+  @@index([userId, createdAt(sort: Desc)])
+  @@map("notifications")
+}
+
+/// Which notifications also go to email, and which alert types are muted.
+model NotificationSettings {
+  userId             String  @id
+  emailMessages      Boolean @default(true)
+  emailBookings      Boolean @default(true)
+  emailReviews       Boolean @default(true)
+  emailOpportunities Boolean @default(true)
+  emailPrices        Boolean @default(false)
+  opportunities      Boolean @default(true) // in-app job alerts
+  priceAlerts        Boolean @default(true) // in-app price drop / cheaper nearby
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("notification_settings")
+}
+
+/// A product someone saved or looked at, with the lowest price they saw,
+/// so a later drop (or a cheaper similar item nearby) can be announced.
+model ProductWatch {
+  userId        String
+  productId     String
+  source        WatchSource
+  lastPriceKobo Int
+  createdAt     DateTime    @default(now())
+  updatedAt     DateTime    @updatedAt
+
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@id([userId, productId])
+  @@index([productId])
+  @@map("product_watches")
+}
+
+/// An open job request any matching pro can respond to (the "opportunity").
+model JobPost {
+  id         String       @id @default(cuid())
+  clientId   String
+  tradeId    Int
+  title      String
+  details    String
+  stateId    Int
+  lgaId      Int
+  budgetKobo Int?
+  start      JobStart     @default(FLEXIBLE)
+  materials  JobMaterials @default(DISCUSS)
+  siteVisit  Boolean      @default(false) // pros should see the site before quoting
+  photoKeys  String[]     @default([]) // R2 keys (or full URLs in local sample data), at most 6
+  status     JobStatus    @default(OPEN)
+  notified   Int          @default(0) // how many pros were alerted
+  repostOfId String? // the closed post this one was reposted from
+  expiresAt  DateTime // open posts close themselves after this
+  createdAt  DateTime     @default(now())
+  updatedAt  DateTime     @default(now()) @updatedAt
+  closedAt   DateTime?
+
+  client  User        @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  trade   Trade       @relation(fields: [tradeId], references: [id])
+  state   State       @relation(fields: [stateId], references: [id])
+  lga     Lga         @relation(fields: [lgaId], references: [id])
+  quotes  JobQuote[]
+  saves   SavedJob[]
+  reports JobReport[]
+
+  @@index([status, tradeId, stateId])
+  @@index([status, expiresAt])
+  @@index([clientId])
+  @@map("job_posts")
+}
+
+/**
+ * A pro's price for a job post. One per pro per job; they can update it until it's decided.
+ */
+model JobQuote {
+  id        String      @id @default(cuid())
+  jobId     String
+  proId     String
+  priceKobo Int
+  startDate DateTime    @db.Date
+  note      String
+  status    QuoteStatus @default(SENT)
+  viewedAt  DateTime?
+  decidedAt DateTime?
+  bookingId String?     @unique
+  createdAt DateTime    @default(now())
+  updatedAt DateTime    @updatedAt
+
+  job     JobPost  @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  pro     User     @relation(fields: [proId], references: [id], onDelete: Cascade)
+  booking Booking? @relation(fields: [bookingId], references: [id], onDelete: SetNull)
+
+  @@unique([jobId, proId])
+  @@index([proId, createdAt])
+  @@map("job_quotes")
+}
+
+model SavedJob {
+  userId    String
+  jobId     String
+  createdAt DateTime @default(now())
+
+  user User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  job  JobPost @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  @@id([userId, jobId])
+  @@index([userId, createdAt])
+  @@map("saved_jobs")
+}
+
+/**
+ * "Tell me about new jobs like these": a saved search, checked when each job is posted.
+ */
+model JobAlert {
+  id            String   @id @default(cuid())
+  userId        String
+  q             String?
+  tradeId       Int?
+  lgaId         Int? // centre of the search; null = anywhere in Nigeria
+  radiusKm      Int      @default(25)
+  minBudgetKobo Int?
+  createdAt     DateTime @default(now())
+
+  user  User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  trade Trade? @relation(fields: [tradeId], references: [id])
+  lga   Lga?   @relation(fields: [lgaId], references: [id])
+
+  @@index([userId])
+  @@map("job_alerts")
+}
+
+model JobReport {
+  id           String       @id @default(cuid())
+  jobId        String
+  reporterId   String
+  reason       ReportReason
+  note         String?
+  status       ReportStatus @default(OPEN)
+  resolvedById String?
+  resolvedAt   DateTime?
+  createdAt    DateTime     @default(now())
+
+  job      JobPost @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  reporter User    @relation(fields: [reporterId], references: [id], onDelete: Cascade)
+
+  @@unique([jobId, reporterId])
+  @@index([status, createdAt])
+  @@map("job_reports")
+}

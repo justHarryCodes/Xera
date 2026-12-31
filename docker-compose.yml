@@ -1,0 +1,25 @@
+# Local development services: Postgres + PostGIS and Redis.
+#   docker compose up -d
+services:
+  postgres:
+    image: postgis/postgis:17-3.5
+    environment:
+      POSTGRES_USER: buildmart
+      POSTGRES_PASSWORD: buildmart
+      POSTGRES_DB: buildmart
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redisdata:/data
+
+volumes:
+  pgdata:
+  redisdata:
